@@ -31,7 +31,9 @@ class MainActivity : AppCompatActivity() {
     private val handler = Handler(Looper.getMainLooper())
     @Volatile private var isRunning = false
     @Volatile private var pendingOrders: JSONArray = JSONArray()
+    private val confirmedOrderIds = Collections.synchronizedSet(mutableSetOf<String>())
     private val timeFmt = SimpleDateFormat("HH:mm:ss", Locale.getDefault())
+    private var lastReloadTime = 0L
 
     @SuppressLint("SetJavaScriptEnabled")
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -148,7 +150,8 @@ class MainActivity : AppCompatActivity() {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) startForegroundService(intent) else startService(intent)
             if (!isRunning) {
                 isRunning = true
-                log("SERVER STARTED (Dashboard Scan Mode - every 6s)")
+                lastReloadTime = 0L
+                log("SERVER STARTED (Safe Mode: 5s scan / 20s refresh)")
                 pollLoop()
             }
         }
@@ -207,22 +210,30 @@ class MainActivity : AppCompatActivity() {
                     pendingOrders = orders
 
                     if (orders.length() > 0) {
-                        log("Pending orders: ${orders.length()} -> Refreshing Paytm Dashboard...")
-                        runOnUiThread { webView.reload() }
+                        val now = System.currentTimeMillis()
+                        if (now - lastReloadTime >= 20000L) {
+                            lastReloadTime = now
+                            log("Pending: ${orders.length()} -> Safe Refresh (20s cooldown)...")
+                            runOnUiThread { webView.reload() }
+                        } else {
+                            runOnUiThread { scanDashboardForPayments() }
+                        }
                     }
                 } catch (e: Exception) {
                     log("Worker poll err: ${e.message}")
                 }
             }
         }
-        handler.postDelayed({ pollLoop() }, 6000)
+        handler.postDelayed({ pollLoop() }, 5000)
     }
 
     private fun scanDashboardForPayments() {
         if (!isRunning || pendingOrders.length() == 0) return
         webView.evaluateJavascript("(function(){ return document.body ? document.body.innerText : ''; })();") { raw ->
             val pageText = unescapeJsString(raw ?: "")
-            if (pageText.contains("Sign in", ignoreCase = true) && !pageText.contains("Payments", ignoreCase = true)) {
+            val normText = pageText.replace('\u00A0', ' ').replace(Regex("\\s+"), " ")
+
+            if (normText.contains("Sign in", ignoreCase = true) && !normText.contains("Payment", ignoreCase = true)) {
                 log("⚠️ Paytm Business লগইন করা নেই! নিচে লগইন করুন।")
                 return@evaluateJavascript
             }
@@ -230,24 +241,29 @@ class MainActivity : AppCompatActivity() {
             for (i in 0 until pendingOrders.length()) {
                 val ord = pendingOrders.getJSONObject(i)
                 val orderId = ord.getString("id")
+                if (confirmedOrderIds.contains(orderId)) continue
+
                 val amt = ord.getDouble("amount")
-                val amtInt = if (amt % 1.0 == 0.0) amt.toInt().toString() else String.format(Locale.US, "%.2f", amt)
                 val amtDec = String.format(Locale.US, "%.2f", amt)
 
-                // ড্যাশবোর্ডের পেমেন্ট লিস্টে Order ID অথবা হুবহু টাকার পরিমাণ খুঁজছে
-                val matched = pageText.contains(orderId, ignoreCase = true) ||
-                        pageText.contains("₹$amtDec") ||
-                        pageText.contains("₹ $amtDec") ||
-                        pageText.contains("₹$amtInt\n") ||
-                        pageText.contains("₹ $amtInt\n")
+                val amtRegex = if (amt % 1.0 == 0.0) {
+                    Regex("₹\\s*${amt.toInt()}(\\.00)?(?!\\d)")
+                } else {
+                    val decTrim = amtDec.trimEnd('0')
+                    Regex("₹\\s*(${Regex.escape(amtDec)}|${Regex.escape(decTrim)})(?!\\d)")
+                }
+
+                val matched = normText.contains(orderId, ignoreCase = true) || amtRegex.containsMatchIn(normText)
 
                 if (matched) {
+                    confirmedOrderIds.add(orderId)
                     val utr = "PTM-" + System.currentTimeMillis()
-                    log("✅ MATCH FOUND on Dashboard for $orderId (₹$amtDec)!")
+                    log("✅ MATCH FOUND for $orderId (₹$amtDec)!")
                     confirmOrderOnWorker(orderId, utr)
                     break
                 } else {
-                    log("⏳ Waiting for $orderId (₹$amtDec) on Dashboard...")
+                    val seen = Regex("₹\\s*[0-9.,]+").findAll(normText).map { it.value }.take(4).joinToString(", ")
+                    log("⏳ Waiting $orderId (₹$amtDec) | Page has: [$seen]")
                 }
             }
         }
@@ -275,8 +291,14 @@ class MainActivity : AppCompatActivity() {
                     JSONObject().put("orderId", orderId).put("utr", utr).toString().toByteArray()
                 )
                 val code = conn.responseCode
-                log("🎉 PAID CONFIRMED! $orderId (HTTP $code)")
+                if (code == 200) {
+                    log("🎉 PAID CONFIRMED! $orderId (HTTP 200)")
+                } else {
+                    confirmedOrderIds.remove(orderId)
+                    log("❌ Confirm failed: HTTP $code")
+                }
             } catch (e: Exception) {
+                confirmedOrderIds.remove(orderId)
                 log("Confirm err: ${e.message}")
             }
         }
