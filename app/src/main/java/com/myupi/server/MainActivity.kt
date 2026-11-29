@@ -10,10 +10,10 @@ import android.view.WindowManager
 import android.webkit.*
 import android.widget.*
 import androidx.appcompat.app.AppCompatActivity
+import org.json.JSONArray
 import org.json.JSONObject
 import java.net.HttpURLConnection
 import java.net.URL
-import java.net.URLEncoder
 import java.text.SimpleDateFormat
 import java.util.*
 import kotlin.concurrent.thread
@@ -21,7 +21,6 @@ import kotlin.concurrent.thread
 class MainActivity : AppCompatActivity() {
 
     private lateinit var webView: WebView
-    private lateinit var checkerWebView: WebView
     private lateinit var terminalText: TextView
     private lateinit var terminalScroll: ScrollView
     private lateinit var workerInput: EditText
@@ -31,9 +30,7 @@ class MainActivity : AppCompatActivity() {
 
     private val handler = Handler(Looper.getMainLooper())
     @Volatile private var isRunning = false
-    @Volatile private var checkingOrder = false
-    private var currentOrderId: String? = null
-    private var orderIndex = 0
+    @Volatile private var pendingOrders: JSONArray = JSONArray()
     private val timeFmt = SimpleDateFormat("HH:mm:ss", Locale.getDefault())
 
     @SuppressLint("SetJavaScriptEnabled")
@@ -78,23 +75,21 @@ class MainActivity : AppCompatActivity() {
         btnRow.addView(syncBtn)
         btnRow.addView(clearBtn)
 
-        // লাইভ স্ক্রলযোগ্য টার্মিনাল
         terminalText = TextView(this).apply {
-            text = "[READY] Terminal active. Tap START to begin.\n"
+            text = "[READY] আগে নিচে Paytm Business-এ লগইন করে Payments পেজ ওপেন করুন, তারপর START চাপুন।\n"
             textSize = 11f
             typeface = Typeface.MONOSPACE
             setTextColor(Color.parseColor("#34D399"))
             setPadding(14, 12, 14, 12)
         }
         terminalScroll = ScrollView(this).apply {
-            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 340)
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 300)
             setBackgroundColor(Color.parseColor("#0B1120"))
             addView(terminalText)
         }
 
-        // হিডেন WebView (Zero-CORS Paytm Status Checker)
-        checkerWebView = WebView(this).apply {
-            visibility = View.GONE
+        webView = WebView(this).apply {
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f)
             settings.javaScriptEnabled = true
             settings.domStorageEnabled = true
             settings.userAgentString = "Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36"
@@ -103,23 +98,11 @@ class MainActivity : AppCompatActivity() {
 
             webViewClient = object : WebViewClient() {
                 override fun onPageFinished(view: WebView?, url: String?) {
-                    val oid = currentOrderId ?: return
-                    view?.evaluateJavascript("(function(){ return document.body ? document.body.innerText : ''; })();") { raw ->
-                        val cleaned = unescapeJsString(raw ?: "")
-                        handlePaytmResponse(oid, cleaned)
+                    if (isRunning && pendingOrders.length() > 0) {
+                        handler.postDelayed({ scanDashboardForPayments() }, 2500)
                     }
                 }
             }
-        }
-
-        // Paytm Business Login WebView
-        webView = WebView(this).apply {
-            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f)
-            settings.javaScriptEnabled = true
-            settings.domStorageEnabled = true
-            settings.userAgentString = "Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36"
-            CookieManager.getInstance().setAcceptCookie(true)
-            CookieManager.getInstance().setAcceptThirdPartyCookies(this, true)
             loadUrl("https://business.paytm.com/")
         }
 
@@ -165,15 +148,13 @@ class MainActivity : AppCompatActivity() {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) startForegroundService(intent) else startService(intent)
             if (!isRunning) {
                 isRunning = true
-                checkingOrder = false
-                log("SERVER STARTED (Checking every 3s)")
+                log("SERVER STARTED (Dashboard Scan Mode - every 6s)")
                 pollLoop()
             }
         }
 
         stopBtn.setOnClickListener {
             isRunning = false
-            checkingOrder = false
             stopService(Intent(this, BridgeService::class.java))
             log("SERVER STOPPED.")
         }
@@ -184,7 +165,6 @@ class MainActivity : AppCompatActivity() {
         root.addView(midInput)
         root.addView(btnRow)
         root.addView(terminalScroll)
-        root.addView(checkerWebView)
         root.addView(webView)
         setContentView(root)
     }
@@ -214,9 +194,8 @@ class MainActivity : AppCompatActivity() {
         if (!isRunning) return
         val wUrl = workerInput.text.toString().trim().trimEnd('/')
         val sec = secretInput.text.toString().trim()
-        val mid = midInput.text.toString().trim()
 
-        if (wUrl.isNotEmpty() && mid.isNotEmpty() && !checkingOrder) {
+        if (wUrl.isNotEmpty()) {
             thread {
                 try {
                     val conn = URL("$wUrl/api/bridge/pending").openConnection() as HttpURLConnection
@@ -224,50 +203,53 @@ class MainActivity : AppCompatActivity() {
                     conn.connectTimeout = 6000
                     conn.readTimeout = 6000
                     val resp = conn.inputStream.bufferedReader().readText()
-                    val orders = JSONObject(resp).optJSONArray("orders")
+                    val orders = JSONObject(resp).optJSONArray("orders") ?: JSONArray()
+                    pendingOrders = orders
 
-                    if (orders != null && orders.length() > 0) {
-                        val idx = orderIndex % orders.length()
-                        orderIndex++
-                        val orderId = orders.getJSONObject(idx).getString("id")
-                        checkingOrder = true
-                        currentOrderId = orderId
-                        log("Checking $orderId (${idx + 1}/${orders.length()})...")
-                        runOnUiThread { loadPaytmStatusUrl(mid, orderId) }
+                    if (orders.length() > 0) {
+                        log("Pending orders: ${orders.length()} -> Refreshing Paytm Dashboard...")
+                        runOnUiThread { webView.reload() }
                     }
                 } catch (e: Exception) {
                     log("Worker poll err: ${e.message}")
                 }
             }
         }
-        handler.postDelayed({ pollLoop() }, 3000)
+        handler.postDelayed({ pollLoop() }, 6000)
     }
 
-    private fun loadPaytmStatusUrl(mid: String, orderId: String) {
-        val payload = """{"MID":"$mid","ORDERID":"$orderId"}"""
-        val url = "https://securegw.paytm.in/merchant-status/getTxnStatus?JsonData=" + URLEncoder.encode(payload, "UTF-8")
-        checkerWebView.loadUrl(url)
-    }
-
-    private fun handlePaytmResponse(orderId: String, body: String) {
-        checkingOrder = false
-        currentOrderId = null
-        if (body.isBlank()) {
-            log("Empty response for $orderId")
-            return
-        }
-        try {
-            val data = JSONObject(body)
-            val status = data.optString("STATUS", "UNKNOWN")
-            val msg = data.optString("RESPMSG", "")
-            log("Paytm [$orderId] -> $status ($msg)")
-            if (status == "TXN_SUCCESS") {
-                val utr = data.optString("BANKTXNID", data.optString("TXNID", "PAYTM-" + System.currentTimeMillis()))
-                confirmOrderOnWorker(orderId, utr)
+    private fun scanDashboardForPayments() {
+        if (!isRunning || pendingOrders.length() == 0) return
+        webView.evaluateJavascript("(function(){ return document.body ? document.body.innerText : ''; })();") { raw ->
+            val pageText = unescapeJsString(raw ?: "")
+            if (pageText.contains("Sign in", ignoreCase = true) && !pageText.contains("Payments", ignoreCase = true)) {
+                log("⚠️ Paytm Business লগইন করা নেই! নিচে লগইন করুন।")
+                return@evaluateJavascript
             }
-        } catch (e: Exception) {
-            val shortBody = body.replace("\n", " ").take(120)
-            log("Non-JSON [$orderId]: $shortBody")
+
+            for (i in 0 until pendingOrders.length()) {
+                val ord = pendingOrders.getJSONObject(i)
+                val orderId = ord.getString("id")
+                val amt = ord.getDouble("amount")
+                val amtInt = if (amt % 1.0 == 0.0) amt.toInt().toString() else String.format(Locale.US, "%.2f", amt)
+                val amtDec = String.format(Locale.US, "%.2f", amt)
+
+                // ড্যাশবোর্ডের পেমেন্ট লিস্টে Order ID অথবা হুবহু টাকার পরিমাণ খুঁজছে
+                val matched = pageText.contains(orderId, ignoreCase = true) ||
+                        pageText.contains("₹$amtDec") ||
+                        pageText.contains("₹ $amtDec") ||
+                        pageText.contains("₹$amtInt\n") ||
+                        pageText.contains("₹ $amtInt\n")
+
+                if (matched) {
+                    val utr = "PTM-" + System.currentTimeMillis()
+                    log("✅ MATCH FOUND on Dashboard for $orderId (₹$amtDec)!")
+                    confirmOrderOnWorker(orderId, utr)
+                    break
+                } else {
+                    log("⏳ Waiting for $orderId (₹$amtDec) on Dashboard...")
+                }
+            }
         }
     }
 
@@ -293,7 +275,7 @@ class MainActivity : AppCompatActivity() {
                     JSONObject().put("orderId", orderId).put("utr", utr).toString().toByteArray()
                 )
                 val code = conn.responseCode
-                log("PAID CONFIRMED! $orderId | UTR: $utr (HTTP $code)")
+                log("🎉 PAID CONFIRMED! $orderId (HTTP $code)")
             } catch (e: Exception) {
                 log("Confirm err: ${e.message}")
             }
